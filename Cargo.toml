@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "server",
+    "wasm-module"
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+chacha20 = "0.9"
