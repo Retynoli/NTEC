@@ -33,7 +33,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn test_positive_scenario() {
-        let test_data = b"Hello, world! We are testing encryption".to_vec();
+        let test_data = include_bytes!("test_file.txt").to_vec();
 
         let original_hash = compute_hash(&test_data);
         assert_eq!(original_hash.len(), 64);
@@ -47,13 +47,12 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn test_negative_scenario() {
-        let test_data = b"Hello, world!".to_vec();
+        let test_data = include_bytes!("test_file.txt").to_vec();
 
         let original_hash = compute_hash(&test_data);
         assert_eq!(original_hash.len(), 64);
 
         let encrypted = post_file("http://localhost:3000/encrypt-corrupt", test_data).await;
-
         let decrypted = decrypt_data(&encrypted);
         let decrypted_hash = compute_hash(&decrypted);
 
