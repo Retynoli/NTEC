@@ -42,7 +42,7 @@ mod tests {
         let decrypted = decrypt_data(&encrypted);
         let decrypted_hash = compute_hash(&decrypted);
 
-        assert_eq!(original_hash, decrypted_hash, "Целостность нарушена");
+        assert_eq!(original_hash, decrypted_hash, "Integrity compromised");
     }
 
     #[wasm_bindgen_test]
@@ -57,6 +57,6 @@ mod tests {
         let decrypted = decrypt_data(&encrypted);
         let decrypted_hash = compute_hash(&decrypted);
 
-        assert_ne!(original_hash, decrypted_hash, "Повреждение не обнаружено");
+        assert_ne!(original_hash, decrypted_hash, "Corruption not detected");
     }
 }
