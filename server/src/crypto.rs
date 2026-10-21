@@ -1,27 +1,55 @@
-use chacha20::cipher::{KeyIvInit, StreamCipher};
-use chacha20::ChaCha20;
+use bytes::Bytes;
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
+use hkdf::Hkdf;
 use rand::RngCore;
+use sha2::Sha256;
+use x25519_dalek::{PublicKey, StaticSecret};
 
-/// Encryption key (32 bytes for ChaCha20)
-/// ⚠️ WARNING: This hardcoded key is for **testing purposes only**.
-/// In production, the key MUST be passed via environment variables
-/// or a secure secrets management system.
-const KEY: &[u8; 32] = b"01234567890123456789012345678901";
+const PUBLIC_KEY_LEN: usize = 32;
+const NONCE_LEN: usize = 12;
+const HEADER_LEN: usize = PUBLIC_KEY_LEN + NONCE_LEN;
 
-/// Generates a random IV (12 bytes) and returns encrypted data with the IV prepended.
-pub fn encrypt(mut data: Vec<u8>) -> Vec<u8> {
-    let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut iv);
+/// Encrypts data for the recipient using an ephemeral X25519 key and authenticated encryption.
+pub fn encrypt(data: Bytes, recipient_key: [u8; PUBLIC_KEY_LEN]) -> Result<Bytes, &'static str> {
+    let mut ephemeral_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut ephemeral_bytes);
+    let ephemeral_secret = StaticSecret::from(ephemeral_bytes);
+    let ephemeral_public = PublicKey::from(&ephemeral_secret);
+    let recipient_public = PublicKey::from(recipient_key);
+    let shared_secret = ephemeral_secret.diffie_hellman(&recipient_public);
 
-    let mut cipher = ChaCha20::new(KEY.into(), &iv.into());
-    let mut output = Vec::with_capacity(12 + data.len());
+    if !shared_secret.was_contributory() {
+        return Err("Recipient public key is invalid");
+    }
 
-    output.extend_from_slice(&iv);
-    output.append(&mut data);
+    let hkdf = Hkdf::<Sha256>::new(Some(b"NTEC encryption v1"), shared_secret.as_bytes());
+    let mut key = [0u8; 32];
+    hkdf.expand(b"ChaCha20-Poly1305 key", &mut key)
+        .map_err(|_| "Failed to derive encryption key")?;
 
-    cipher.apply_keystream(&mut output[12..]);
+    let mut nonce = [0u8; NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let mut output = Vec::with_capacity(HEADER_LEN + data.len() + 16);
+    output.extend_from_slice(ephemeral_public.as_bytes());
+    output.extend_from_slice(&nonce);
 
-    output
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(&key).map_err(|_| "Failed to initialize cipher")?;
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: data.as_ref(),
+                aad: &output,
+            },
+        )
+        .map_err(|_| "Failed to encrypt data")?;
+    output.extend_from_slice(&ciphertext);
+
+    Ok(Bytes::from(output))
 }
 
 /// Corrupts data by inverting a random byte.
