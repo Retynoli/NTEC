@@ -9,13 +9,19 @@ use rand::RngCore;
 const KEY: &[u8; 32] = b"01234567890123456789012345678901";
 
 /// Generates a random IV (12 bytes) and returns encrypted data with the IV prepended.
-pub fn encrypt(data: &[u8]) -> Vec<u8> {
+pub fn encrypt(mut data: Vec<u8>) -> Vec<u8> {
     let mut iv = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut iv);
+
     let mut cipher = ChaCha20::new(KEY.into(), &iv.into());
-    let mut encrypted = data.to_vec();
-    cipher.apply_keystream(&mut encrypted);
-    [iv.as_slice(), &encrypted].concat()
+    let mut output = Vec::with_capacity(12 + data.len());
+
+    output.extend_from_slice(&iv);
+    output.append(&mut data);
+
+    cipher.apply_keystream(&mut output[12..]);
+
+    output
 }
 
 /// Corrupts data by inverting a random byte.

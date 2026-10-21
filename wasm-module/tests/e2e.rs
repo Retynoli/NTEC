@@ -22,13 +22,56 @@ mod tests {
             .await
             .expect("Failed to send POST request");
 
-        assert_eq!(response.status(), 200, "Encryption should succeed");
+        assert_eq!(response.status(), 202, "Encryption job should be queued");
 
-        response
-            .bytes()
-            .await
-            .expect("Failed to read encrypted response")
-            .into()
+        let accepted: serde_json::Value =
+            serde_json::from_slice(&response.bytes().await.expect("Failed to read job response"))
+                .expect("Invalid job response");
+
+        let job_id = accepted["job_id"].as_u64().expect("Missing job ID");
+        let status_url = format!("http://localhost:3000/jobs/{job_id}");
+        let client = reqwest::Client::new();
+
+        for _ in 0..100 {
+            let response = client
+                .get(&status_url)
+                .send()
+                .await
+                .expect("Failed to check job status");
+
+            assert!(response.status().is_success(), "Job status should succeed");
+
+            let status: serde_json::Value =
+                serde_json::from_slice(&response.bytes().await.expect("Failed to read job status"))
+                    .expect("Invalid job status");
+
+            match status["status"].as_str() {
+                Some("completed") => {
+                    let result_url = status["result_url"]
+                        .as_str()
+                        .expect("Completed job is missing its result URL");
+
+                    let result = client
+                        .get(format!("http://localhost:3000{result_url}"))
+                        .send()
+                        .await
+                        .expect("Failed to fetch job result");
+
+                    assert!(result.status().is_success(), "Job result should be ready");
+
+                    return result
+                        .bytes()
+                        .await
+                        .expect("Failed to read encrypted result")
+                        .into();
+                }
+                Some("failed") => panic!("Encryption job failed"),
+                Some("queued" | "running") => {}
+                _ => panic!("Unexpected job status"),
+            }
+        }
+
+        panic!("Encryption job did not complete in time")
     }
 
     #[wasm_bindgen_test]

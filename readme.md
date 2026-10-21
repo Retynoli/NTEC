@@ -27,8 +27,10 @@ This project consists of three main components:
 ## Features
 
 - **Server**: Async encryption service with two endpoints
-    - `/encrypt` - Encrypts uploaded files and returns encrypted data
-    - `/encrypt-corrupt` - Encrypts data and deliberately corrupts it for testing
+    - `/encrypt` - Queues an uploaded file for encryption
+    - `/encrypt-corrupt` - Queues encryption and deliberate corruption for testing
+    - `/jobs/{job_id}` - Returns a queued job's status
+    - `/jobs/{job_id}/result` - Returns the completed job's data
 - **WASM Module**: Client-side WebAssembly module for:
     - Computing SHA-256 hashes of files
     - Decrypting data received from the server
@@ -107,8 +109,16 @@ The server will start on `http://localhost:3000`.
 
 | Endpoint           | Method | Description                                                 |
 |--------------------|--------|-------------------------------------------------------------|
-| `/encrypt`         | POST   | Encrypts uploaded file (multipart/form-data, field: "file") |
-| `/encrypt-corrupt` | POST   | Encrypts file and corrupts the result (for testing)         |
+| `/encrypt`         | POST   | Queues uploaded file (multipart/form-data, field: "file")   |
+| `/encrypt-corrupt` | POST   | Queues encryption and corrupts the result (for testing)     |
+| `/jobs/{job_id}`   | GET    | Returns `queued`, `running`, `completed`, or `failed` status|
+| `/jobs/{job_id}/result` | GET | Returns the completed bytes; fetch once the job is complete |
+
+The POST endpoints return `202 Accepted` with a `job_id`, `status_url`, and
+`result_url`. Poll the status URL until its status is `completed`, then fetch
+the result URL. The queue is in-memory, bounded to 100 waiting jobs, and uses
+two background workers; job results are removed after they are fetched. Jobs
+are not persisted across server restarts.
 
 ## Running Tests
 
