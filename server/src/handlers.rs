@@ -1,45 +1,56 @@
-use crate::crypto::{corrupt, encrypt};
-use crate::error::AppError;
-use axum::extract::{Multipart, Path, State};
-use axum::http::StatusCode;
-use axum::routing::{get, post};
+use crate::{
+    crypto::{encrypt_file, is_valid_recipient_key, CHUNK_SIZE, PUBLIC_KEY_LEN},
+    error::AppError,
+};
 use axum::{
-    body::Bytes,
+    body::Body,
+    extract::{DefaultBodyLimit, Multipart, Path, State},
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
+    routing::{get, post},
     Json, Router,
 };
-use bytes::BytesMut;
+use futures_util::StreamExt;
 use serde::Serialize;
 use std::{
     collections::HashMap,
+    io,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
 };
+use tempfile::{NamedTempFile, TempPath};
 use tokio::{
-    sync::{mpsc, Mutex},
+    io::AsyncWriteExt,
+    sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore},
     task,
 };
+use tokio_util::io::ReaderStream;
 use tracing::{error, info};
 
-const QUEUE_CAPACITY: usize = 100;
+const QUEUE_CAPACITY: usize = 2;
 const WORKER_COUNT: usize = 2;
+const MAX_UPLOAD_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+const MAX_MULTIPART_OVERHEAD: usize = 1024 * 1024;
 
-type Processor = Box<dyn FnOnce(Bytes, [u8; 32]) -> Result<Bytes, &'static str> + Send + 'static>;
 type Jobs = Arc<Mutex<HashMap<u64, JobState>>>;
 
 struct QueuedJob {
     id: u64,
-    data: Bytes,
-    recipient_key: [u8; 32],
-    process: Processor,
+    input_path: TempPath,
+    recipient_key: [u8; PUBLIC_KEY_LEN],
+    corrupt: bool,
+    permit: OwnedSemaphorePermit,
 }
 
 enum JobState {
     Queued,
     Running,
-    Completed(Bytes),
+    Completed {
+        path: TempPath,
+        _permit: OwnedSemaphorePermit,
+    },
     Failed,
 }
 
@@ -48,6 +59,7 @@ struct JobQueue {
     sender: mpsc::Sender<QueuedJob>,
     jobs: Jobs,
     next_id: Arc<AtomicU64>,
+    slots: Arc<Semaphore>,
 }
 
 #[derive(Serialize)]
@@ -84,14 +96,26 @@ impl JobQueue {
                     };
 
                     jobs.lock().await.insert(job.id, JobState::Running);
-                    let result =
-                        task::spawn_blocking(move || (job.process)(job.data, job.recipient_key))
-                            .await;
+                    let result = task::spawn_blocking(move || {
+                        let mut output = NamedTempFile::new()?;
+                        encrypt_file(
+                            job.input_path.as_ref(),
+                            output.as_file_mut(),
+                            job.recipient_key,
+                            job.corrupt,
+                        )?;
+                        output.as_file_mut().sync_all()?;
+                        Ok::<_, io::Error>((output.into_temp_path(), job.permit))
+                    })
+                    .await;
 
                     let state = match result {
-                        Ok(Ok(data)) => JobState::Completed(data),
+                        Ok(Ok((path, permit))) => JobState::Completed {
+                            path,
+                            _permit: permit,
+                        },
                         Ok(Err(err)) => {
-                            error!(job.id, error = err, "Queued processing job failed");
+                            error!(job.id, error = %err, "Queued encryption job failed");
                             JobState::Failed
                         }
                         Err(err) => {
@@ -108,23 +132,26 @@ impl JobQueue {
             sender,
             jobs,
             next_id: Arc::new(AtomicU64::new(1)),
+            slots: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
         }
     }
 
     async fn enqueue(
         &self,
-        data: Bytes,
-        recipient_key: [u8; 32],
-        process: impl FnOnce(Bytes, [u8; 32]) -> Result<Bytes, &'static str> + Send + 'static,
+        input_path: TempPath,
+        recipient_key: [u8; PUBLIC_KEY_LEN],
+        corrupt: bool,
+        permit: OwnedSemaphorePermit,
     ) -> Result<u64, AppError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.jobs.lock().await.insert(id, JobState::Queued);
 
         let job = QueuedJob {
             id,
-            data,
+            input_path,
             recipient_key,
-            process: Box::new(process),
+            corrupt,
+            permit,
         };
 
         if self.sender.send(job).await.is_err() {
@@ -142,46 +169,102 @@ pub(crate) fn router() -> Router {
         .route("/encrypt-corrupt", post(encrypt_and_corrupt_handler))
         .route("/jobs/:job_id", get(job_status_handler))
         .route("/jobs/:job_id/result", get(job_result_handler))
+        .layer(DefaultBodyLimit::max(
+            MAX_UPLOAD_BYTES as usize + MAX_MULTIPART_OVERHEAD,
+        ))
         .with_state(JobQueue::new())
 }
 
-async fn process_file<F>(
+async fn process_file(
     State(queue): State<JobQueue>,
     mut multipart: Multipart,
-    process: F,
-) -> Result<Response, AppError>
-where
-    F: FnOnce(Bytes, [u8; 32]) -> Result<Bytes, &'static str> + Send + 'static,
-{
-    let mut data = None;
+    corrupt: bool,
+) -> Result<Response, AppError> {
+    let permit = Arc::clone(&queue.slots)
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Unavailable)?;
+    let mut data_path = None;
     let mut recipient_key = None;
+    let mut received_bytes = 0u64;
 
     while let Some(field) = multipart.next_field().await? {
-        if field.name() == Some("file") {
-            if data.is_some() {
-                return Err(AppError::BadRequest("Duplicate 'file' field".to_string()));
-            }
-            data = Some(field.bytes().await?);
-        } else if field.name() == Some("public_key") {
-            if recipient_key.is_some() {
-                return Err(AppError::BadRequest(
-                    "Duplicate 'public_key' field".to_string(),
-                ));
-            }
-            let bytes = field.bytes().await?;
-            recipient_key =
-                Some(bytes.as_ref().try_into().map_err(|_| {
-                    AppError::BadRequest("'public_key' must be 32 bytes".to_string())
+        match field.name() {
+            Some("file") => {
+                if data_path.is_some() {
+                    return Err(AppError::BadRequest("Duplicate 'file' field".to_string()));
+                }
+
+                let temp_file = NamedTempFile::new().map_err(|err| {
+                    error!(error = %err, "Failed to create temporary upload file");
+                    AppError::Internal
+                })?;
+                let mut file = tokio::fs::File::from_std(temp_file.reopen().map_err(|err| {
+                    error!(error = %err, "Failed to open temporary upload file");
+                    AppError::Internal
                 })?);
+                let mut field = field;
+                while let Some(chunk) = field.chunk().await? {
+                    received_bytes = received_bytes.saturating_add(chunk.len() as u64);
+                    if received_bytes > MAX_UPLOAD_BYTES {
+                        return Err(AppError::PayloadTooLarge);
+                    }
+                    file.write_all(&chunk).await.map_err(|err| {
+                        error!(error = %err, "Failed to write temporary upload file");
+                        AppError::Internal
+                    })?;
+                }
+                file.flush().await.map_err(|err| {
+                    error!(error = %err, "Failed to flush temporary upload file");
+                    AppError::Internal
+                })?;
+                drop(file);
+                data_path = Some(temp_file.into_temp_path());
+            }
+            Some("public_key") => {
+                if recipient_key.is_some() {
+                    return Err(AppError::BadRequest(
+                        "Duplicate 'public_key' field".to_string(),
+                    ));
+                }
+
+                let mut bytes = [0u8; PUBLIC_KEY_LEN];
+                let mut length = 0;
+                let mut field = field;
+                while let Some(chunk) = field.chunk().await? {
+                    if length + chunk.len() > PUBLIC_KEY_LEN {
+                        return Err(AppError::BadRequest(
+                            "'public_key' must be 32 bytes".to_string(),
+                        ));
+                    }
+                    bytes[length..length + chunk.len()].copy_from_slice(&chunk);
+                    length += chunk.len();
+                }
+                if length != PUBLIC_KEY_LEN {
+                    return Err(AppError::BadRequest(
+                        "'public_key' must be 32 bytes".to_string(),
+                    ));
+                }
+                if !is_valid_recipient_key(bytes) {
+                    return Err(AppError::BadRequest(
+                        "'public_key' is not a valid X25519 public key".to_string(),
+                    ));
+                }
+                recipient_key = Some(bytes);
+            }
+            _ => {}
         }
     }
 
-    let data = data.ok_or_else(|| AppError::BadRequest("Missing 'file' field".to_string()))?;
+    let input_path =
+        data_path.ok_or_else(|| AppError::BadRequest("Missing 'file' field".to_string()))?;
     let recipient_key = recipient_key
         .ok_or_else(|| AppError::BadRequest("Missing 'public_key' field".to_string()))?;
-    info!("Received file of {} bytes", data.len());
+    info!(bytes = received_bytes, "Received upload");
 
-    let job_id = queue.enqueue(data, recipient_key, process).await?;
+    let job_id = queue
+        .enqueue(input_path, recipient_key, corrupt, permit)
+        .await?;
     let accepted = JobAccepted {
         job_id,
         status_url: format!("/jobs/{job_id}"),
@@ -195,22 +278,14 @@ async fn encrypt_handler(
     queue: State<JobQueue>,
     multipart: Multipart,
 ) -> Result<Response, AppError> {
-    process_file(queue, multipart, encrypt).await
+    process_file(queue, multipart, false).await
 }
 
 async fn encrypt_and_corrupt_handler(
     queue: State<JobQueue>,
     multipart: Multipart,
 ) -> Result<Response, AppError> {
-    process_file(queue, multipart, |data, recipient_key| {
-        let enc = encrypt(data, recipient_key)?;
-        let mut enc = enc
-            .try_into_mut()
-            .unwrap_or_else(|data| BytesMut::from(data.as_ref()));
-        corrupt(&mut enc);
-        Ok(enc.freeze())
-    })
-    .await
+    process_file(queue, multipart, true).await
 }
 
 async fn job_status_handler(
@@ -223,7 +298,7 @@ async fn job_status_handler(
     let response = match state {
         JobState::Queued => JobStatusResponse::Queued,
         JobState::Running => JobStatusResponse::Running,
-        JobState::Completed(_) => JobStatusResponse::Completed {
+        JobState::Completed { .. } => JobStatusResponse::Completed {
             result_url: format!("/jobs/{job_id}/result"),
         },
         JobState::Failed => JobStatusResponse::Failed,
@@ -236,15 +311,138 @@ async fn job_result_handler(
     State(queue): State<JobQueue>,
     Path(job_id): Path<u64>,
 ) -> Result<Response, AppError> {
-    let mut jobs = queue.jobs.lock().await;
-    let state = jobs.remove(&job_id).ok_or(AppError::NotFound)?;
+    let state = {
+        let mut jobs = queue.jobs.lock().await;
+        let state = jobs.remove(&job_id).ok_or(AppError::NotFound)?;
+        match state {
+            pending @ (JobState::Queued | JobState::Running) => {
+                jobs.insert(job_id, pending);
+                return Err(AppError::NotReady);
+            }
+            state => state,
+        }
+    };
 
     match state {
-        JobState::Completed(data) => Ok(data.into_response()),
-        pending @ (JobState::Queued | JobState::Running) => {
-            jobs.insert(job_id, pending);
-            Err(AppError::NotReady)
+        JobState::Completed { path, _permit } => {
+            let file = tokio::fs::File::open(&path).await.map_err(|err| {
+                error!(job_id, error = %err, "Failed to open encrypted result");
+                AppError::Internal
+            })?;
+            let stream = futures_util::stream::try_unfold(
+                (ReaderStream::with_capacity(file, CHUNK_SIZE), path, _permit),
+                |(mut reader, path, permit)| async move {
+                    match reader.next().await {
+                        Some(Ok(chunk)) => Ok(Some((chunk, (reader, path, permit)))),
+                        Some(Err(err)) => Err(err),
+                        None => Ok(None),
+                    }
+                },
+            );
+            let mut response = Response::new(Body::from_stream(stream));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            Ok(response)
         }
         JobState::Failed => Err(AppError::Internal),
+        JobState::Queued | JobState::Running => unreachable!("pending jobs are handled above"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::HEADER_LEN;
+    use axum::{
+        body::{to_bytes, Bytes},
+        http::Request,
+    };
+    use futures_util::stream;
+    use tower::ServiceExt;
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    #[tokio::test]
+    async fn streams_multipart_uploads_larger_than_the_default_limit() {
+        const BOUNDARY: &str = "streaming-test-boundary";
+        let input = (0..(3 * 1024 * 1024))
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let private_key = [11; 32];
+        let public_key = PublicKey::from(&StaticSecret::from(private_key)).to_bytes();
+
+        let mut chunks: Vec<Result<Bytes, io::Error>> = vec![Ok(Bytes::from_static(
+            b"--streaming-test-boundary\r\nContent-Disposition: form-data; name=\"public_key\"\r\n\r\n",
+        ))];
+        chunks.push(Ok(Bytes::copy_from_slice(&public_key)));
+        chunks.push(Ok(Bytes::from_static(
+            b"\r\n--streaming-test-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"large.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+        )));
+        chunks.extend(
+            input
+                .chunks(32 * 1024)
+                .map(|chunk| Ok(Bytes::copy_from_slice(chunk))),
+        );
+        chunks.push(Ok(Bytes::from_static(
+            b"\r\n--streaming-test-boundary--\r\n",
+        )));
+
+        let app = router();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/encrypt")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(Body::from_stream(stream::iter(chunks)))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let accepted: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let job_id = accepted["job_id"].as_u64().unwrap();
+
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/jobs/{job_id}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status: serde_json::Value = serde_json::from_slice(
+                    &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+                )
+                .unwrap();
+                match status["status"].as_str() {
+                    Some("completed") => break status,
+                    Some("failed") => panic!("Streaming encryption job failed"),
+                    Some("queued" | "running") => tokio::task::yield_now().await,
+                    _ => panic!("Unexpected job status"),
+                }
+            }
+        })
+        .await
+        .expect("Streaming encryption job did not complete in time");
+
+        let result_url = status["result_url"].as_str().unwrap();
+        let response = app
+            .oneshot(Request::get(result_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let encrypted = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let chunks = input.len().div_ceil(CHUNK_SIZE);
+        assert_eq!(
+            encrypted.len(),
+            HEADER_LEN + input.len() + 20 * (chunks + 1)
+        );
     }
 }
