@@ -38,10 +38,10 @@ This project consists of three main components:
 
 ## Tech Stack
 
-- **Server**: Rust, tokio, axum, ChaCha20 encryption
+- **Server**: Rust, tokio, axum, X25519 key agreement, ChaCha20-Poly1305 authenticated encryption
 - **WASM**: Rust, wasm-bindgen, WebAssembly
 - **Testing**: wasm-bindgen-test, web-sys
-- **Encryption**: ChaCha20 stream cipher, SHA-256 hashing
+- **Encryption**: Per-upload X25519 key agreement and ChaCha20-Poly1305; SHA-256 hashing
 
 ## Project Structure
 
@@ -109,8 +109,8 @@ The server will start on `http://localhost:3000`.
 
 | Endpoint           | Method | Description                                                 |
 |--------------------|--------|-------------------------------------------------------------|
-| `/encrypt`         | POST   | Queues uploaded file (multipart/form-data, field: "file")   |
-| `/encrypt-corrupt` | POST   | Queues encryption and corrupts the result (for testing)     |
+| `/encrypt`         | POST   | Queues an uploaded `file` and 32-byte `public_key` field    |
+| `/encrypt-corrupt` | POST   | Same fields; corrupts ciphertext for authentication testing |
 | `/jobs/{job_id}`   | GET    | Returns `queued`, `running`, `completed`, or `failed` status|
 | `/jobs/{job_id}/result` | GET | Returns the completed bytes; fetch once the job is complete |
 
@@ -119,6 +119,16 @@ The POST endpoints return `202 Accepted` with a `job_id`, `status_url`, and
 the result URL. The queue is in-memory, bounded to 100 waiting jobs, and uses
 two background workers; job results are removed after they are fetched. Jobs
 are not persisted across server restarts.
+
+For each upload, the client must generate a fresh X25519 keypair using a
+cryptographically secure random-number generator. Send the 32-byte public key
+as the multipart `public_key` field and keep the private key client-side for
+`decrypt_data(encrypted_bytes, private_key)`. That function returns an error
+when ciphertext authentication fails. The encrypted response is encoded as
+the server's ephemeral public key (32 bytes), nonce (12 bytes), then
+authenticated ciphertext. Use HTTPS in production to protect the upload and
+public-key exchange. This protects the returned ciphertext from parties without
+the private key; the server still receives and processes the original plaintext.
 
 ## Running Tests
 
@@ -138,9 +148,11 @@ wasm-pack test --headless --firefox
 
 ## Security Notes
 
-### Encryption Key
-
-⚠️ **IMPORTANT**: The encryption key is hardcoded in the source for **testing purposes only**!
+There is no shared encryption key embedded in the server or WASM module. Each
+response is encrypted to the client-provided one-time public key using an
+ephemeral server key. Never reuse client keypairs between uploads, and keep
+each private key out of requests and logs. Integration tests generate their
+client keypairs with the browser's Web Crypto API.
 
 ## Scenarios Covered
 
@@ -149,18 +161,15 @@ wasm-pack test --headless --firefox
 1. WASM computes hash of original file
 2. File is sent to `/encrypt` endpoint
 3. Server encrypts the file
-4. WASM decrypts the response
+4. WASM authenticates and decrypts the response with the client's private key
 5. WASM computes hash of decrypted data
 6. Hashes match → integrity preserved ✅
 
 ### Negative Scenario
 
-1. WASM computes hash of original file
-2. File is sent to `/encrypt-corrupt` endpoint
-3. Server encrypts and corrupts the data
-4. WASM decrypts the corrupted data
-5. WASM computes hash of decrypted data
-6. Hashes don't match → corruption detected ✅
+1. File is sent to `/encrypt-corrupt` endpoint
+2. Server encrypts and corrupts the data
+3. WASM rejects the corrupted response during authentication ✅
 
 ## Troubleshooting
 

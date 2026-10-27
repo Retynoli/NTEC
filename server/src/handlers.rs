@@ -4,9 +4,11 @@ use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{
+    body::Bytes,
     response::{IntoResponse, Response},
     Json, Router,
 };
+use bytes::BytesMut;
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -24,19 +26,20 @@ use tracing::{error, info};
 const QUEUE_CAPACITY: usize = 100;
 const WORKER_COUNT: usize = 2;
 
-type Processor = Box<dyn FnOnce(Vec<u8>) -> Vec<u8> + Send + 'static>;
+type Processor = Box<dyn FnOnce(Bytes, [u8; 32]) -> Result<Bytes, &'static str> + Send + 'static>;
 type Jobs = Arc<Mutex<HashMap<u64, JobState>>>;
 
 struct QueuedJob {
     id: u64,
-    data: Vec<u8>,
+    data: Bytes,
+    recipient_key: [u8; 32],
     process: Processor,
 }
 
 enum JobState {
     Queued,
     Running,
-    Completed(Vec<u8>),
+    Completed(Bytes),
     Failed,
 }
 
@@ -81,10 +84,16 @@ impl JobQueue {
                     };
 
                     jobs.lock().await.insert(job.id, JobState::Running);
-                    let result = task::spawn_blocking(move || (job.process)(job.data)).await;
+                    let result =
+                        task::spawn_blocking(move || (job.process)(job.data, job.recipient_key))
+                            .await;
 
                     let state = match result {
-                        Ok(data) => JobState::Completed(data),
+                        Ok(Ok(data)) => JobState::Completed(data),
+                        Ok(Err(err)) => {
+                            error!(job.id, error = err, "Queued processing job failed");
+                            JobState::Failed
+                        }
                         Err(err) => {
                             error!(job.id, error = %err, "Queued processing task failed");
                             JobState::Failed
@@ -104,8 +113,9 @@ impl JobQueue {
 
     async fn enqueue(
         &self,
-        data: Vec<u8>,
-        process: impl FnOnce(Vec<u8>) -> Vec<u8> + Send + 'static,
+        data: Bytes,
+        recipient_key: [u8; 32],
+        process: impl FnOnce(Bytes, [u8; 32]) -> Result<Bytes, &'static str> + Send + 'static,
     ) -> Result<u64, AppError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.jobs.lock().await.insert(id, JobState::Queued);
@@ -113,6 +123,7 @@ impl JobQueue {
         let job = QueuedJob {
             id,
             data,
+            recipient_key,
             process: Box::new(process),
         };
 
@@ -140,24 +151,44 @@ async fn process_file<F>(
     process: F,
 ) -> Result<Response, AppError>
 where
-    F: FnOnce(Vec<u8>) -> Vec<u8> + Send + 'static,
+    F: FnOnce(Bytes, [u8; 32]) -> Result<Bytes, &'static str> + Send + 'static,
 {
+    let mut data = None;
+    let mut recipient_key = None;
+
     while let Some(field) = multipart.next_field().await? {
         if field.name() == Some("file") {
-            let data = field.bytes().await?;
-            info!("Received file of {} bytes", data.len());
-
-            let job_id = queue.enqueue(Vec::from(data), process).await?;
-            let accepted = JobAccepted {
-                job_id,
-                status_url: format!("/jobs/{job_id}"),
-                result_url: format!("/jobs/{job_id}/result"),
-            };
-
-            return Ok((StatusCode::ACCEPTED, Json(accepted)).into_response());
+            if data.is_some() {
+                return Err(AppError::BadRequest("Duplicate 'file' field".to_string()));
+            }
+            data = Some(field.bytes().await?);
+        } else if field.name() == Some("public_key") {
+            if recipient_key.is_some() {
+                return Err(AppError::BadRequest(
+                    "Duplicate 'public_key' field".to_string(),
+                ));
+            }
+            let bytes = field.bytes().await?;
+            recipient_key =
+                Some(bytes.as_ref().try_into().map_err(|_| {
+                    AppError::BadRequest("'public_key' must be 32 bytes".to_string())
+                })?);
         }
     }
-    Err(AppError::BadRequest("Missing 'file' field".to_string()))
+
+    let data = data.ok_or_else(|| AppError::BadRequest("Missing 'file' field".to_string()))?;
+    let recipient_key = recipient_key
+        .ok_or_else(|| AppError::BadRequest("Missing 'public_key' field".to_string()))?;
+    info!("Received file of {} bytes", data.len());
+
+    let job_id = queue.enqueue(data, recipient_key, process).await?;
+    let accepted = JobAccepted {
+        job_id,
+        status_url: format!("/jobs/{job_id}"),
+        result_url: format!("/jobs/{job_id}/result"),
+    };
+
+    Ok((StatusCode::ACCEPTED, Json(accepted)).into_response())
 }
 
 async fn encrypt_handler(
@@ -171,10 +202,13 @@ async fn encrypt_and_corrupt_handler(
     queue: State<JobQueue>,
     multipart: Multipart,
 ) -> Result<Response, AppError> {
-    process_file(queue, multipart, |data| {
-        let mut enc = encrypt(data);
+    process_file(queue, multipart, |data, recipient_key| {
+        let enc = encrypt(data, recipient_key)?;
+        let mut enc = enc
+            .try_into_mut()
+            .unwrap_or_else(|data| BytesMut::from(data.as_ref()));
         corrupt(&mut enc);
-        enc
+        Ok(enc.freeze())
     })
     .await
 }
