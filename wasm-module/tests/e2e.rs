@@ -2,64 +2,22 @@
 mod tests {
     use reqwest::multipart;
     use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
-    use wasm_module::{compute_hash, ClientKeyPair, Sha256State};
+    use wasm_module::{compute_hash, decrypt_data};
+    use x25519_dalek::{PublicKey, StaticSecret};
 
     wasm_bindgen_test_configure!(run_in_browser);
 
-    fn client_keypair() -> (ClientKeyPair, [u8; 32]) {
-        let key_pair = ClientKeyPair::new().expect("Web Crypto should generate a keypair");
-        let public_key = key_pair.public_key().try_into().unwrap();
-        (key_pair, public_key)
-    }
-
-    fn decrypt_stream(encrypted: &[u8], key_pair: &ClientKeyPair) -> Vec<u8> {
-        const HEADER_LEN: usize = 36;
-        const RECORD_HEADER_LEN: usize = 4;
-        const TAG_LEN: usize = 16;
-
-        assert!(
-            encrypted.len() >= HEADER_LEN,
-            "Missing encrypted stream header"
-        );
-        let header = &encrypted[..HEADER_LEN];
-        let decryptor = key_pair
-            .create_decryptor(header)
-            .expect("Stream header should be valid");
-        let mut offset = HEADER_LEN;
-        let mut counter = 0;
-        let mut plaintext = Vec::new();
-
-        loop {
-            assert!(
-                encrypted.len() - offset >= RECORD_HEADER_LEN + TAG_LEN,
-                "Truncated encrypted chunk"
-            );
-            let chunk_len = u32::from_be_bytes(
-                encrypted[offset..offset + RECORD_HEADER_LEN]
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            let record_len = RECORD_HEADER_LEN + chunk_len + TAG_LEN;
-            let end = offset + record_len;
-            let chunk = decryptor
-                .decrypt_chunk(counter, &encrypted[offset..end])
-                .expect("Encrypted chunk should authenticate");
-            offset = end;
-            counter += 1;
-
-            if chunk_len == 0 {
-                assert_eq!(offset, encrypted.len(), "Unexpected data after end marker");
-                break;
-            }
-            plaintext.extend_from_slice(&chunk);
-        }
-        plaintext
-    }
-
-    fn multi_chunk_test_data() -> Vec<u8> {
-        (0..(64 * 1024 * 2 + 137))
-            .map(|index| (index % 251) as u8)
-            .collect()
+    fn client_keypair() -> ([u8; 32], [u8; 32]) {
+        let mut private_key = [0; 32];
+        web_sys::window()
+            .expect("Browser window should exist")
+            .crypto()
+            .expect("Web Crypto should be available")
+            .get_random_values_with_u8_array(&mut private_key)
+            .expect("Web Crypto should generate a private key");
+        let secret = StaticSecret::from(private_key);
+        let public_key = PublicKey::from(&secret).to_bytes();
+        (private_key, public_key)
     }
 
     async fn post_file(url: &str, bytes: Vec<u8>, public_key: [u8; 32]) -> Vec<u8> {
@@ -137,19 +95,15 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn test_positive_scenario() {
-        let test_data = multi_chunk_test_data();
+        let test_data = include_bytes!("test_file.txt").to_vec();
 
         let original_hash = compute_hash(&test_data);
         assert_eq!(original_hash.len(), 64);
-        let mut incremental_hash = Sha256State::new();
-        for chunk in test_data.chunks(64 * 1024) {
-            incremental_hash.update(chunk);
-        }
-        assert_eq!(incremental_hash.finalize(), original_hash);
 
-        let (key_pair, public_key) = client_keypair();
+        let (private_key, public_key) = client_keypair();
         let encrypted = post_file("http://localhost:3000/encrypt", test_data, public_key).await;
-        let decrypted = decrypt_stream(&encrypted, &key_pair);
+        let decrypted =
+            decrypt_data(&encrypted, &private_key).expect("Encrypted response should decrypt");
         let decrypted_hash = compute_hash(&decrypted);
 
         assert_eq!(original_hash, decrypted_hash, "Integrity compromised");
@@ -157,9 +111,9 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn test_negative_scenario() {
-        let test_data = multi_chunk_test_data();
+        let test_data = include_bytes!("test_file.txt").to_vec();
 
-        let (key_pair, public_key) = client_keypair();
+        let (private_key, public_key) = client_keypair();
         let encrypted = post_file(
             "http://localhost:3000/encrypt-corrupt",
             test_data,
@@ -167,16 +121,8 @@ mod tests {
         )
         .await;
 
-        let header = &encrypted[..36];
-        let decryptor = key_pair
-            .create_decryptor(header)
-            .expect("Stream header should be valid");
-        let record_len =
-            4 + u32::from_be_bytes(encrypted[36..40].try_into().unwrap()) as usize + 16;
         assert!(
-            decryptor
-                .decrypt_chunk(0, &encrypted[36..36 + record_len])
-                .is_err(),
+            decrypt_data(&encrypted, &private_key).is_err(),
             "Corrupted ciphertext should fail authentication"
         );
     }

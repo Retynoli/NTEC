@@ -15,8 +15,6 @@ pub enum AppError {
     NotReady,
     #[error("Service unavailable")]
     Unavailable,
-    #[error("Uploaded file exceeds the maximum allowed size")]
-    PayloadTooLarge,
     #[error("Internal server error")]
     Internal,
 }
@@ -36,11 +34,6 @@ impl IntoResponse for AppError {
             AppError::Unavailable => {
                 (StatusCode::SERVICE_UNAVAILABLE, "Job queue unavailable").into_response()
             }
-            AppError::PayloadTooLarge => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Uploaded file exceeds the maximum allowed size",
-            )
-                .into_response(),
             AppError::Internal => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
             }
