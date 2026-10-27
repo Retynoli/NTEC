@@ -33,7 +33,7 @@ This project consists of three main components:
     - `/jobs/{job_id}/result` - Returns the completed job's data
 - **WASM Module**: Client-side WebAssembly module for:
     - Computing SHA-256 hashes of files
-    - Incrementally hashing and decrypting streamed data
+    - Decrypting data received from the server
 - **End-to-End Testing**: Integration tests covering both positive and negative scenarios
 
 ## Tech Stack
@@ -116,29 +116,19 @@ The server will start on `http://localhost:3000`.
 
 The POST endpoints return `202 Accepted` with a `job_id`, `status_url`, and
 `result_url`. Poll the status URL until its status is `completed`, then fetch
-the result URL. Uploads are spooled to disk in chunks, with a 5 GiB per-file
-limit. At most two jobs can hold temporary files at once; a slot is released
-after the result is fetched. Ensure the server's temporary directory has enough
-free space. Job metadata is held in memory and is not persisted across restarts.
+the result URL. The queue is in-memory, bounded to 100 waiting jobs, and uses
+two background workers; job results are removed after they are fetched. Jobs
+are not persisted across server restarts.
 
-For each upload, create a fresh WASM `ClientKeyPair`; it generates its private
-key with browser Web Crypto and keeps it in WASM memory. Add
-`clientKeyPair.public_key()` as the multipart `public_key` field. Append the
-browser `File` directly as `file`; do not first call `arrayBuffer()`.
-
-Consume the result with `response.body.getReader()`. Read the 36-byte stream
-header (ephemeral public key and random nonce prefix), then create a
-`StreamDecryptor` with `clientKeyPair.create_decryptor(header)`. HTTP stream
-chunks do not necessarily align with encryption records, so buffer only enough
-bytes to assemble the current 4-byte big-endian record length, ciphertext, and
-16-byte tag. Pass each record to `decryptor.decrypt_chunk(counter, record)`,
-then write the returned plaintext chunk to the desired output sink. Chunks are
-at most 64 KiB. Process the authenticated zero-size end record and don't treat
-the file as complete until it authenticates. Use `Sha256State.update` as file
-chunks are read or decrypted, then call `finalize` to hash without retaining
-the entire file in memory. Use HTTPS in production to protect the upload and
-public-key exchange. The server still receives and processes the original
-plaintext.
+For each upload, the client must generate a fresh X25519 keypair using a
+cryptographically secure random-number generator. Send the 32-byte public key
+as the multipart `public_key` field and keep the private key client-side for
+`decrypt_data(encrypted_bytes, private_key)`. That function returns an error
+when ciphertext authentication fails. The encrypted response is encoded as
+the server's ephemeral public key (32 bytes), nonce (12 bytes), then
+authenticated ciphertext. Use HTTPS in production to protect the upload and
+public-key exchange. This protects the returned ciphertext from parties without
+the private key; the server still receives and processes the original plaintext.
 
 ## Running Tests
 
