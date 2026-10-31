@@ -1,3 +1,9 @@
+//! Browser-based end-to-end tests for the WebAssembly client and HTTP server.
+//!
+//! The server must be running on `localhost:3000` before these tests are
+//! executed. The tests submit files for encryption and verify both successful
+//! decryption and rejection of tampered ciphertext.
+
 #[cfg(test)]
 mod tests {
     use reqwest::multipart;
@@ -7,6 +13,7 @@ mod tests {
 
     wasm_bindgen_test_configure!(run_in_browser);
 
+    /// Generates a client X25519 keypair using the browser's cryptographic RNG.
     fn client_keypair() -> ([u8; 32], [u8; 32]) {
         let mut private_key = [0; 32];
         web_sys::window()
@@ -20,7 +27,10 @@ mod tests {
         (private_key, public_key)
     }
 
+    /// Uploads bytes and a recipient public key, then polls until the job result
+    /// is ready and returns the encrypted response.
     async fn post_file(url: &str, bytes: Vec<u8>, public_key: [u8; 32]) -> Vec<u8> {
+        let client = reqwest::Client::new();
         let form = multipart::Form::new()
             .part(
                 "file",
@@ -34,7 +44,7 @@ mod tests {
                 multipart::Part::bytes(public_key.to_vec()).file_name("public-key.bin"),
             );
 
-        let response = reqwest::Client::new()
+        let response = client
             .post(url)
             .multipart(form)
             .send()
@@ -49,7 +59,6 @@ mod tests {
 
         let job_id = accepted["job_id"].as_u64().expect("Missing job ID");
         let status_url = format!("http://localhost:3000/jobs/{job_id}");
-        let client = reqwest::Client::new();
 
         for _ in 0..100 {
             let response = client
@@ -93,6 +102,7 @@ mod tests {
         panic!("Encryption job did not complete in time")
     }
 
+    /// Verifies that a file survives encryption and decryption without changes.
     #[wasm_bindgen_test]
     async fn test_positive_scenario() {
         let test_data = include_bytes!("test_file.txt").to_vec();
@@ -109,11 +119,13 @@ mod tests {
         assert_eq!(original_hash, decrypted_hash, "Integrity compromised");
     }
 
+    /// Verifies that decryption rejects ciphertext deliberately corrupted by the server.
     #[wasm_bindgen_test]
     async fn test_negative_scenario() {
         let test_data = include_bytes!("test_file.txt").to_vec();
 
         let (private_key, public_key) = client_keypair();
+
         let encrypted = post_file(
             "http://localhost:3000/encrypt-corrupt",
             test_data,
