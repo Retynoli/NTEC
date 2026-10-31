@@ -1,3 +1,9 @@
+//! HTTP endpoints and asynchronous job processing for file encryption.
+//!
+//! Upload routes validate multipart file and public-key fields, enqueue work,
+//! and return a job identifier. Separate routes expose job status and retrieve
+//! completed results.
+
 use crate::crypto::{corrupt, encrypt};
 use crate::error::AppError;
 use axum::extract::{Multipart, Path, State};
@@ -26,47 +32,74 @@ use tracing::{error, info};
 const QUEUE_CAPACITY: usize = 100;
 const WORKER_COUNT: usize = 2;
 
+/// An owned operation that processes uploaded bytes for a recipient.
 type Processor = Box<dyn FnOnce(Bytes, [u8; 32]) -> Result<Bytes, &'static str> + Send + 'static>;
+
+/// Shared state map holding the latest status or result for each job.
 type Jobs = Arc<Mutex<HashMap<u64, JobState>>>;
 
+/// Work item sent to an encryption worker.
 struct QueuedJob {
+    /// Unique identifier used by status and result endpoints.
     id: u64,
+    /// File contents submitted for processing.
     data: Bytes,
+    /// X25519 public key to which the output is encrypted.
     recipient_key: [u8; 32],
+    /// Processing operation to execute for this job.
     process: Processor,
 }
 
+/// Current state of a queued encryption job.
 enum JobState {
+    /// Accepted and waiting for a worker.
     Queued,
+    /// Currently being processed by a worker.
     Running,
+    /// Successfully processed; contains the result bytes.
     Completed(Bytes),
+    /// Processing failed.
     Failed,
 }
 
+/// Sender, job state, and identifier allocator shared by request handlers.
 #[derive(Clone)]
 struct JobQueue {
+    /// Bounded channel used to dispatch work to workers.
     sender: mpsc::Sender<QueuedJob>,
+    /// Job states and completed results.
     jobs: Jobs,
+    /// Monotonically allocated job identifiers.
     next_id: Arc<AtomicU64>,
 }
 
+/// Response body returned when the server accepts an encryption job.
 #[derive(Serialize)]
 struct JobAccepted {
+    /// Identifier used to query the job and fetch its result.
     job_id: u64,
+    /// Relative URL for polling the job status.
     status_url: String,
+    /// Relative URL for retrieving the encrypted result.
     result_url: String,
 }
 
+/// JSON representation of an encryption job's state.
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum JobStatusResponse {
+    /// The job is waiting for a worker.
     Queued,
+    /// A worker is processing the job.
     Running,
+    /// Processing completed; includes the URL for the result.
     Completed { result_url: String },
+    /// Processing failed.
     Failed,
 }
 
 impl JobQueue {
+    /// Creates a bounded queue and starts the configured worker tasks.
     fn new() -> Self {
         let (sender, receiver) = mpsc::channel::<QueuedJob>(QUEUE_CAPACITY);
         let jobs = Arc::new(Mutex::new(HashMap::new()));
@@ -77,13 +110,9 @@ impl JobQueue {
             let jobs = Arc::clone(&jobs);
 
             tokio::spawn(async move {
-                loop {
-                    let job = receiver.lock().await.recv().await;
-                    let Some(job) = job else {
-                        break;
-                    };
-
+                while let Some(job) = receiver.lock().await.recv().await {
                     jobs.lock().await.insert(job.id, JobState::Running);
+
                     let result =
                         task::spawn_blocking(move || (job.process)(job.data, job.recipient_key))
                             .await;
@@ -111,6 +140,7 @@ impl JobQueue {
         }
     }
 
+    /// Registers and dispatches a job, returning its identifier once queued.
     async fn enqueue(
         &self,
         data: Bytes,
@@ -136,6 +166,7 @@ impl JobQueue {
     }
 }
 
+/// Builds the application's routes and initializes its shared job queue.
 pub(crate) fn router() -> Router {
     Router::new()
         .route("/encrypt", post(encrypt_handler))
@@ -145,6 +176,11 @@ pub(crate) fn router() -> Router {
         .with_state(JobQueue::new())
 }
 
+/// Reads the required multipart fields and enqueues their processing operation.
+///
+/// The request must contain exactly one `file` field and one 32-byte
+/// `public_key` field. On success, returns an HTTP 202 response containing the
+/// job identifier and its status/result URLs.
 async fn process_file<F>(
     State(queue): State<JobQueue>,
     mut multipart: Multipart,
@@ -179,6 +215,7 @@ where
     let data = data.ok_or_else(|| AppError::BadRequest("Missing 'file' field".to_string()))?;
     let recipient_key = recipient_key
         .ok_or_else(|| AppError::BadRequest("Missing 'public_key' field".to_string()))?;
+
     info!("Received file of {} bytes", data.len());
 
     let job_id = queue.enqueue(data, recipient_key, process).await?;
@@ -191,6 +228,7 @@ where
     Ok((StatusCode::ACCEPTED, Json(accepted)).into_response())
 }
 
+/// Accepts a file upload and queues encryption for the supplied public key.
 async fn encrypt_handler(
     queue: State<JobQueue>,
     multipart: Multipart,
@@ -198,6 +236,8 @@ async fn encrypt_handler(
     process_file(queue, multipart, encrypt).await
 }
 
+/// Accepts a file upload and queues encryption followed by deliberate
+/// corruption of the resulting bytes.
 async fn encrypt_and_corrupt_handler(
     queue: State<JobQueue>,
     multipart: Multipart,
@@ -213,6 +253,9 @@ async fn encrypt_and_corrupt_handler(
     .await
 }
 
+/// Returns the current state of the identified job.
+///
+/// Completed jobs include a relative URL from which the result can be fetched.
 async fn job_status_handler(
     State(queue): State<JobQueue>,
     Path(job_id): Path<u64>,
@@ -232,6 +275,10 @@ async fn job_status_handler(
     Ok(Json(response))
 }
 
+/// Returns and removes a completed result, or reports that it is not ready.
+///
+/// Pending jobs remain available for subsequent status checks and retrieval
+/// attempts. Failed jobs produce an internal-server-error response.
 async fn job_result_handler(
     State(queue): State<JobQueue>,
     Path(job_id): Path<u64>,
