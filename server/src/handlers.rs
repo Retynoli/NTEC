@@ -6,7 +6,8 @@
 
 use crate::crypto::{corrupt, encrypt};
 use crate::error::AppError;
-use axum::extract::{Multipart, Path, State};
+use axum::extract::multipart::Field;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{
@@ -22,6 +23,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{mpsc, Mutex},
@@ -31,6 +33,18 @@ use tracing::{error, info};
 
 const QUEUE_CAPACITY: usize = 100;
 const WORKER_COUNT: usize = 2;
+const MAX_UPLOAD_SIZE: usize = 256 * 1024 * 1024;
+const MULTIPART_OVERHEAD_LIMIT: usize = 64 * 1024;
+const MAX_REQUEST_SIZE: usize = MAX_UPLOAD_SIZE + MULTIPART_OVERHEAD_LIMIT;
+const COMPLETED_JOB_RETENTION: Duration = Duration::from_secs(30 * 60);
+const FAILED_JOB_RETENTION: Duration = Duration::from_secs(10 * 60);
+const JOB_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
+fn exceeds_limit(current_size: usize, incoming_size: usize, limit: usize) -> bool {
+    current_size
+        .checked_add(incoming_size)
+        .map_or(true, |size| size > limit)
+}
 
 /// An owned operation that processes uploaded bytes for a recipient.
 type Processor = Box<dyn FnOnce(Bytes, [u8; 32]) -> Result<Bytes, &'static str> + Send + 'static>;
@@ -57,9 +71,21 @@ enum JobState {
     /// Currently being processed by a worker.
     Running,
     /// Successfully processed; contains the result bytes.
-    Completed(Bytes),
+    Completed { data: Bytes, finished_at: Instant },
     /// Processing failed.
-    Failed,
+    Failed { failed_at: Instant },
+}
+
+impl JobState {
+    fn is_expired(&self, now: Instant) -> bool {
+        let (finished_at, retention) = match self {
+            Self::Completed { finished_at, .. } => (*finished_at, COMPLETED_JOB_RETENTION),
+            Self::Failed { failed_at } => (*failed_at, FAILED_JOB_RETENTION),
+            Self::Queued | Self::Running => return false,
+        };
+
+        now.duration_since(finished_at) >= retention
+    }
 }
 
 /// Sender, job state, and identifier allocator shared by request handlers.
@@ -118,20 +144,41 @@ impl JobQueue {
                             .await;
 
                     let state = match result {
-                        Ok(Ok(data)) => JobState::Completed(data),
+                        Ok(Ok(data)) => JobState::Completed {
+                            data,
+                            finished_at: Instant::now(),
+                        },
                         Ok(Err(err)) => {
                             error!(job.id, error = err, "Queued processing job failed");
-                            JobState::Failed
+                            JobState::Failed {
+                                failed_at: Instant::now(),
+                            }
                         }
                         Err(err) => {
                             error!(job.id, error = %err, "Queued processing task failed");
-                            JobState::Failed
+                            JobState::Failed {
+                                failed_at: Instant::now(),
+                            }
                         }
                     };
                     jobs.lock().await.insert(job.id, state);
                 }
             });
         }
+
+        let cleanup_jobs = Arc::clone(&jobs);
+
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(JOB_CLEANUP_INTERVAL);
+            loop {
+                interval.tick().await;
+
+                cleanup_jobs
+                    .lock()
+                    .await
+                    .retain(|_, state| !state.is_expired(Instant::now()));
+            }
+        });
 
         Self {
             sender,
@@ -174,6 +221,25 @@ pub(crate) fn router() -> Router {
         .route("/jobs/:job_id", get(job_status_handler))
         .route("/jobs/:job_id/result", get(job_result_handler))
         .with_state(JobQueue::new())
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_SIZE))
+}
+
+/// Reads a multipart field without buffering more than its allowed size.
+async fn read_bounded_field(
+    mut field: Field<'_>,
+    max_size: usize,
+    too_large: AppError,
+) -> Result<Bytes, AppError> {
+    let mut data = BytesMut::new();
+
+    while let Some(chunk) = field.chunk().await? {
+        if exceeds_limit(data.len(), chunk.len(), max_size) {
+            return Err(too_large);
+        }
+        data.extend_from_slice(&chunk);
+    }
+
+    Ok(data.freeze())
 }
 
 /// Reads the required multipart fields and enqueues their processing operation.
@@ -197,14 +263,20 @@ where
             if data.is_some() {
                 return Err(AppError::BadRequest("Duplicate 'file' field".to_string()));
             }
-            data = Some(field.bytes().await?);
+            data =
+                Some(read_bounded_field(field, MAX_UPLOAD_SIZE, AppError::PayloadTooLarge).await?);
         } else if field.name() == Some("public_key") {
             if recipient_key.is_some() {
                 return Err(AppError::BadRequest(
                     "Duplicate 'public_key' field".to_string(),
                 ));
             }
-            let bytes = field.bytes().await?;
+            let bytes = read_bounded_field(
+                field,
+                32,
+                AppError::BadRequest("'public_key' must be 32 bytes".to_string()),
+            )
+            .await?;
             recipient_key =
                 Some(bytes.as_ref().try_into().map_err(|_| {
                     AppError::BadRequest("'public_key' must be 32 bytes".to_string())
@@ -266,10 +338,10 @@ async fn job_status_handler(
     let response = match state {
         JobState::Queued => JobStatusResponse::Queued,
         JobState::Running => JobStatusResponse::Running,
-        JobState::Completed(_) => JobStatusResponse::Completed {
+        JobState::Completed { .. } => JobStatusResponse::Completed {
             result_url: format!("/jobs/{job_id}/result"),
         },
-        JobState::Failed => JobStatusResponse::Failed,
+        JobState::Failed { .. } => JobStatusResponse::Failed,
     };
 
     Ok(Json(response))
@@ -287,11 +359,53 @@ async fn job_result_handler(
     let state = jobs.remove(&job_id).ok_or(AppError::NotFound)?;
 
     match state {
-        JobState::Completed(data) => Ok(data.into_response()),
+        JobState::Completed { data, .. } => Ok(data.into_response()),
         pending @ (JobState::Queued | JobState::Running) => {
             jobs.insert(job_id, pending);
             Err(AppError::NotReady)
         }
-        JobState::Failed => Err(AppError::Internal),
+        JobState::Failed { .. } => Err(AppError::Internal),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_size_limit_accepts_exact_limit_and_rejects_larger_fields() {
+        assert!(!exceeds_limit(MAX_UPLOAD_SIZE, 0, MAX_UPLOAD_SIZE));
+        assert!(exceeds_limit(MAX_UPLOAD_SIZE, 1, MAX_UPLOAD_SIZE));
+        assert!(exceeds_limit(usize::MAX, 1, MAX_UPLOAD_SIZE));
+        assert_eq!(MAX_UPLOAD_SIZE, 256 * 1024 * 1024);
+        assert_eq!(MAX_REQUEST_SIZE, MAX_UPLOAD_SIZE + MULTIPART_OVERHEAD_LIMIT);
+    }
+
+    #[test]
+    fn job_expiry_removes_only_completed_and_failed_jobs_after_retention() {
+        let now = Instant::now();
+        let mut jobs = HashMap::from([
+            (
+                1,
+                JobState::Completed {
+                    data: Bytes::new(),
+                    finished_at: now - COMPLETED_JOB_RETENTION,
+                },
+            ),
+            (
+                2,
+                JobState::Failed {
+                    failed_at: now - FAILED_JOB_RETENTION,
+                },
+            ),
+            (3, JobState::Queued),
+            (4, JobState::Running),
+        ]);
+
+        jobs.retain(|_, state| !state.is_expired(now));
+
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.contains_key(&3));
+        assert!(jobs.contains_key(&4));
     }
 }
