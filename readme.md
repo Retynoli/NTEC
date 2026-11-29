@@ -117,8 +117,15 @@ The server will start on `http://localhost:3000`.
 The POST endpoints return `202 Accepted` with a `job_id`, `status_url`, and
 `result_url`. Poll the status URL until its status is `completed`, then fetch
 the result URL. The queue is in-memory, bounded to 100 waiting jobs, and uses
-two background workers; job results are removed after they are fetched. Jobs
-are not persisted across server restarts.
+two background workers. Completed results expire 30 minutes after processing,
+and failed-job records expire after 10 minutes; jobs are also removed when their
+completed results are fetched. Queued and running jobs are not expired by this
+cleanup. Jobs are not persisted across server restarts.
+
+Uploads are limited to 256 MiB per file. The server buffers the upload and
+encrypted result in memory, so large files still require substantial available
+server memory while processing. The WASM client also buffers the encrypted
+and decrypted data in memory.
 
 For each upload, the client must generate a fresh X25519 keypair using a
 cryptographically secure random-number generator. Send the 32-byte public key

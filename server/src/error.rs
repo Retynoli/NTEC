@@ -21,6 +21,9 @@ pub enum AppError {
     /// The job queue cannot accept work.
     #[error("Service unavailable")]
     Unavailable,
+    /// The request exceeds the configured upload size limits.
+    #[error("Payload too large")]
+    PayloadTooLarge,
     /// Job processing failed.
     #[error("Internal server error")]
     Internal,
@@ -29,7 +32,11 @@ pub enum AppError {
 /// Converts multipart parsing failures into client-facing bad-request errors.
 impl From<MultipartError> for AppError {
     fn from(err: MultipartError) -> Self {
-        AppError::BadRequest(format!("Multipart error: {}", err))
+        if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            AppError::PayloadTooLarge
+        } else {
+            AppError::BadRequest(format!("Multipart error: {}", err))
+        }
     }
 }
 
@@ -43,6 +50,11 @@ impl IntoResponse for AppError {
             AppError::Unavailable => {
                 (StatusCode::SERVICE_UNAVAILABLE, "Job queue unavailable").into_response()
             }
+            AppError::PayloadTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Upload exceeds the configured size limits (256 MiB maximum file size)",
+            )
+                .into_response(),
             AppError::Internal => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
             }
