@@ -1549,6 +1549,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -2137,8 +2138,8 @@ dependencies = [
  "sha2",
  "wasm-bindgen",
  "wasm-bindgen-test",
- "web-sys",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

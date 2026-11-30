@@ -13,6 +13,7 @@ use hkdf::Hkdf;
 use rand::RngCore;
 use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey};
+use zeroize::Zeroizing;
 
 const PUBLIC_KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
@@ -34,10 +35,10 @@ pub fn encrypt(data: Bytes, recipient_key: [u8; PUBLIC_KEY_LEN]) -> Result<Bytes
         return Err("Recipient public key is invalid");
     }
 
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
 
     Hkdf::<Sha256>::new(Some(b"NTEC encryption v1"), shared_secret.as_bytes())
-        .expand(b"ChaCha20-Poly1305 key", &mut key)
+        .expand(b"ChaCha20-Poly1305 key", &mut key[..])
         .map_err(|_| "Failed to derive encryption key")?;
 
     let mut nonce = [0u8; NONCE_LEN];
@@ -48,7 +49,7 @@ pub fn encrypt(data: Bytes, recipient_key: [u8; PUBLIC_KEY_LEN]) -> Result<Bytes
     output.extend_from_slice(&nonce);
 
     let cipher =
-        ChaCha20Poly1305::new_from_slice(&key).map_err(|_| "Failed to initialize cipher")?;
+        ChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_| "Failed to initialize cipher")?;
 
     let ciphertext = cipher
         .encrypt(

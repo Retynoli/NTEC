@@ -8,24 +8,9 @@
 mod tests {
     use reqwest::multipart;
     use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
-    use wasm_module::{compute_hash, decrypt_data};
-    use x25519_dalek::{PublicKey, StaticSecret};
+    use wasm_module::{compute_hash, ClientKey};
 
     wasm_bindgen_test_configure!(run_in_browser);
-
-    /// Generates a client X25519 keypair using the browser's cryptographic RNG.
-    fn client_keypair() -> ([u8; 32], [u8; 32]) {
-        let mut private_key = [0; 32];
-        web_sys::window()
-            .expect("Browser window should exist")
-            .crypto()
-            .expect("Web Crypto should be available")
-            .get_random_values_with_u8_array(&mut private_key)
-            .expect("Web Crypto should generate a private key");
-        let secret = StaticSecret::from(private_key);
-        let public_key = PublicKey::from(&secret).to_bytes();
-        (private_key, public_key)
-    }
 
     /// Uploads bytes and a recipient public key, then polls until the job result
     /// is ready and returns the encrypted response.
@@ -110,13 +95,27 @@ mod tests {
         let original_hash = compute_hash(&test_data);
         assert_eq!(original_hash.len(), 64);
 
-        let (private_key, public_key) = client_keypair();
+        let mut client_key = ClientKey::new();
+
+        let public_key: [u8; 32] = client_key
+            .public_key()
+            .expect("Public key should be available")
+            .try_into()
+            .expect("X25519 public key should be 32 bytes");
+
         let encrypted = post_file("http://localhost:3000/encrypt", test_data, public_key).await;
-        let decrypted =
-            decrypt_data(&encrypted, &private_key).expect("Encrypted response should decrypt");
+
+        let decrypted = client_key
+            .decrypt_data(&encrypted)
+            .expect("Encrypted response should decrypt");
+
         let decrypted_hash = compute_hash(&decrypted);
 
         assert_eq!(original_hash, decrypted_hash, "Integrity compromised");
+        assert!(
+            client_key.public_key().is_err(),
+            "Private key should be consumed"
+        );
     }
 
     /// Verifies that decryption rejects ciphertext deliberately corrupted by the server.
@@ -124,7 +123,12 @@ mod tests {
     async fn test_negative_scenario() {
         let test_data = include_bytes!("test_file.txt").to_vec();
 
-        let (private_key, public_key) = client_keypair();
+        let mut client_key = ClientKey::new();
+        let public_key: [u8; 32] = client_key
+            .public_key()
+            .expect("Public key should be available")
+            .try_into()
+            .expect("X25519 public key should be 32 bytes");
 
         let encrypted = post_file(
             "http://localhost:3000/encrypt-corrupt",
@@ -133,9 +137,15 @@ mod tests {
         )
         .await;
 
-        assert!(
-            decrypt_data(&encrypted, &private_key).is_err(),
-            "Corrupted ciphertext should fail authentication"
+        assert!(client_key.decrypt_data(&encrypted).is_err());
+        assert_eq!(
+            client_key
+                .decrypt_data(&encrypted)
+                .unwrap_err()
+                .as_string()
+                .as_deref(),
+            Some("Private key has already been used"),
+            "Private key should be consumed after failed decryption"
         );
     }
 }

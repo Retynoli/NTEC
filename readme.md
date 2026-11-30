@@ -127,15 +127,18 @@ encrypted result in memory, so large files still require substantial available
 server memory while processing. The WASM client also buffers the encrypted
 and decrypted data in memory.
 
-For each upload, the client must generate a fresh X25519 keypair using a
-cryptographically secure random-number generator. Send the 32-byte public key
-as the multipart `public_key` field and keep the private key client-side for
-`decrypt_data(encrypted_bytes, private_key)`. That function returns an error
-when ciphertext authentication fails. The encrypted response is encoded as
-the server's ephemeral public key (32 bytes), nonce (12 bytes), then
-authenticated ciphertext. Use HTTPS in production to protect the upload and
-public-key exchange. This protects the returned ciphertext from parties without
-the private key; the server still receives and processes the original plaintext.
+For each upload, create a fresh `ClientKey` in the WASM module. It generates an
+X25519 keypair with the browser's cryptographic random-number generator and
+keeps the private key in WASM. Send only `clientKey.public_key()` as the
+multipart `public_key` field. After fetching the encrypted response, call
+`clientKey.decrypt_data(encrypted_bytes)`. This consumes and zeroizes the
+private key whether decryption succeeds or fails; the key cannot be reused.
+Call `clientKey.free()` when done to release the WASM key object, especially if
+it is abandoned before decryption. The encrypted response is encoded as the
+server's ephemeral public key (32 bytes), nonce (12 bytes), then authenticated
+ciphertext. Use HTTPS in production to protect the upload and public-key
+exchange. This protects the returned ciphertext from parties without the
+private key; the server still receives and processes the original plaintext.
 
 ## Running Tests
 
