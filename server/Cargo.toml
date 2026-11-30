@@ -16,4 +16,5 @@ tracing = "0.1.44"
 thiserror = "2.0.18"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tower-http = { version = "0.7.0", features = ["cors"] }
-x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
+x25519-dalek = { version = "2", features = ["getrandom", "zeroize"] }
+zeroize = "1"
