@@ -1,2 +1,17 @@
-/target
-/.idea
+/target/
+/server/target/
+/wasm-module/target/
+/wasm-module/pkg/
+
+# IDEs and editors
+/.idea/
+/.vs/
+/.fleet/
+/.vscode/*.code-workspace
+*.swp
+*.swo
+*~
+
+# Operating systems
+.DS_Store
+Thumbs.db

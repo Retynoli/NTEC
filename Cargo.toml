@@ -8,3 +8,13 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+description = "Per-upload file encryption service with a WebAssembly client."
+repository = "https://github.com/Retynoli/NTEC"
+readme = "readme.md"
+
+[workspace.dependencies]
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["getrandom", "zeroize"] }
+zeroize = "1"
