@@ -43,7 +43,7 @@ const JOB_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 fn exceeds_limit(current_size: usize, incoming_size: usize, limit: usize) -> bool {
     current_size
         .checked_add(incoming_size)
-        .map_or(true, |size| size > limit)
+        .is_none_or(|size| size > limit)
 }
 
 /// An owned operation that processes uploaded bytes for a recipient.
