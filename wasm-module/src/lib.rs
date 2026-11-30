@@ -35,6 +35,12 @@ pub struct ClientKey {
     private_key: Option<EphemeralSecret>,
 }
 
+impl Default for ClientKey {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[wasm_bindgen]
 impl ClientKey {
     /// Generates a fresh X25519 keypair using the browser's cryptographic RNG.
